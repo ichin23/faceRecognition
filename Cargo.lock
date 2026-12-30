@@ -479,8 +479,6 @@ dependencies = [
  "ctrlc",
  "image",
  "reqwest",
- "serde",
- "serde_json",
  "thiserror",
  "tracing",
  "tracing-subscriber",

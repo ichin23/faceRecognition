@@ -1,0 +1,23 @@
+[Unit]
+Description=Face Recognition TV Box Client (Headless Rust CLI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=facerec
+SupplementaryGroups=video
+WorkingDirectory=/opt/face-recognition
+EnvironmentFile=/etc/face-recognition/client.env
+ExecStart=/opt/face-recognition/face-recognition-client
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
