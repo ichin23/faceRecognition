@@ -1,0 +1,26 @@
+[package]
+name = "face-recognition-client"
+version = "2.0.0"
+edition = "2021"
+description = "Headless CLI face detection and crop uploader for Armbian TV Boxes"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+ctrlc = "3.4"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "multipart", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tract-onnx = "0.21"
+v4l = { version = "0.14", default-features = false, features = ["v4l2"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
