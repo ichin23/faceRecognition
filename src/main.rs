@@ -44,7 +44,8 @@ fn main() -> Result<()> {
     let device = config.device.clone();
     let width = config.width;
     let height = config.height;
-    let open_cam = move || V4lCamera::open(&device, width, height);
+    let fps = config.fps;
+    let open_cam = move || V4lCamera::open(&device, width, height, fps);
 
     if config.test_camera {
         run_test_camera_with(&config, open_cam, &detector, stop)?;
@@ -66,7 +67,7 @@ fn main() -> Result<()> {
     let stats = run_pipeline_with(&config, open_cam, &detector, queue_ref, stop)?;
 
     if let Some((q, handle)) = uploader {
-        q.close();
+        q.close_discard_pending();
         let _ = handle.join();
     }
 

@@ -46,18 +46,56 @@ impl FaceTracker {
         }
     }
 
+    /// Marks active tracks as still seen during quiet frames skipped by `MotionGate`,
+    /// preventing seated/stationary people from expiring before `force_check_secs` fires.
+    pub fn keep_alive(&mut self, now: Instant) {
+        for track in &mut self.tracks {
+            track.last_seen = now;
+        }
+    }
+
     pub fn update(&mut self, observations: &[TrackObservation], now: Instant) -> Vec<TrackDecision> {
         // Prune expired tracks
         self.tracks
             .retain(|t| now.saturating_duration_since(t.last_seen) <= self.ttl);
 
+        // Global descending-score matching: IoU matches (score in 1.25..2.0) always outrank
+        // centroid-only matches (score in 0.2..1.0), preventing a newcomer from stealing a
+        // neighbor's track just because it arrived earlier in confidence order.
+        let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
+        for (obs_idx, obs) in observations.iter().enumerate() {
+            let (cx, cy) = obs.bbox.center();
+            let obs_diag = obs.bbox.diagonal();
+            for (track_idx, track) in self.tracks.iter().enumerate() {
+                let iou = obs.bbox.iou(&track.bbox);
+                if iou >= MIN_MATCH_IOU {
+                    pairs.push((obs_idx, track_idx, 1.0 + iou));
+                    continue;
+                }
+                let (tx, ty) = track.bbox.center();
+                let dist = ((cx - tx).powi(2) + (cy - ty).powi(2)).sqrt();
+                let max_diag = obs_diag.max(track.bbox.diagonal()).max(1.0);
+                let ratio = dist / max_diag;
+                if ratio <= MAX_CENTROID_RATIO {
+                    pairs.push((obs_idx, track_idx, 1.0 - ratio));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut matched_track_for_obs: Vec<Option<usize>> = vec![None; observations.len()];
         let mut claimed_tracks = vec![false; self.tracks.len()];
+        for (obs_idx, track_idx, _score) in pairs {
+            if matched_track_for_obs[obs_idx].is_none() && !claimed_tracks[track_idx] {
+                matched_track_for_obs[obs_idx] = Some(track_idx);
+                claimed_tracks[track_idx] = true;
+            }
+        }
+
         let mut decisions = Vec::with_capacity(observations.len());
 
-        for obs in observations {
-            let matched_idx = self.find_best_track(obs.bbox, &claimed_tracks);
-            if let Some(idx) = matched_idx {
-                claimed_tracks[idx] = true;
+        for (obs_idx, obs) in observations.iter().enumerate() {
+            if let Some(idx) = matched_track_for_obs[obs_idx] {
                 let track = &mut self.tracks[idx];
                 track.bbox = obs.bbox;
                 track.last_seen = now;
@@ -105,7 +143,6 @@ impl FaceTracker {
                     last_sent_sharpness: obs.sharpness,
                     upgraded: false,
                 });
-                claimed_tracks.push(true);
                 decisions.push(TrackDecision {
                     track_id: id,
                     should_send: true,
@@ -115,43 +152,6 @@ impl FaceTracker {
         }
 
         decisions
-    }
-
-    fn find_best_track(&self, bbox: Rect, claimed: &[bool]) -> Option<usize> {
-        let (cx, cy) = bbox.center();
-        let obs_diag = bbox.diagonal();
-
-        let mut best_idx: Option<usize> = None;
-        let mut best_score = 0.0f32;
-
-        for (i, track) in self.tracks.iter().enumerate() {
-            if claimed[i] {
-                continue;
-            }
-            let iou = bbox.iou(&track.bbox);
-            if iou >= MIN_MATCH_IOU {
-                let score = 1.0 + iou;
-                if score > best_score {
-                    best_score = score;
-                    best_idx = Some(i);
-                }
-                continue;
-            }
-
-            let (tx, ty) = track.bbox.center();
-            let dist = ((cx - tx).powi(2) + (cy - ty).powi(2)).sqrt();
-            let max_diag = obs_diag.max(track.bbox.diagonal()).max(1.0);
-            let ratio = dist / max_diag;
-            if ratio <= MAX_CENTROID_RATIO {
-                let score = 1.0 - ratio;
-                if score > best_score {
-                    best_score = score;
-                    best_idx = Some(i);
-                }
-            }
-        }
-
-        best_idx
     }
 }
 
@@ -234,5 +234,58 @@ mod tests {
         let d2 = tracker.update(&[box_a], t0 + Duration::from_secs(3));
         assert_ne!(d2[0].track_id, d1[0].track_id);
         assert!(d2[0].should_send);
+    }
+
+    #[test]
+    fn high_confidence_newcomer_does_not_steal_neighbor_track() {
+        let mut tracker = FaceTracker::new(Duration::from_secs(2), Duration::from_secs(15));
+        let t0 = Instant::now();
+
+        // Face A enters on left -> track 1
+        let d1 = tracker.update(&[obs(20.0, 20.0, 100.0, 100.0, 90.0)], t0);
+        assert!(d1[0].should_send);
+
+        // Next frame: Face B appears close beside A (within centroid radius) and arrives FIRST
+        // (e.g., higher detector confidence), while Face A has high IoU with its own track.
+        let d2 = tracker.update(
+            &[
+                obs(105.0, 20.0, 185.0, 100.0, 95.0), // Face B (newcomer)
+                obs(22.0, 20.0, 102.0, 100.0, 90.0),  // Face A (existing)
+            ],
+            t0 + Duration::from_millis(300),
+        );
+        // Face B MUST be treated as new (should_send=true), Face A MUST keep track 1 (cooldown)
+        assert!(d2[0].should_send);
+        assert_ne!(d2[0].track_id, d1[0].track_id);
+        assert_eq!(d2[1].track_id, d1[0].track_id);
+        assert!(!d2[1].should_send);
+    }
+
+    #[test]
+    fn seated_student_with_default_ttl_and_force_check_respects_cooldown() {
+        use crate::motion::MotionGate;
+        use image::{Rgb, RgbImage};
+
+        // Defaults: force_check_secs=5, track_ttl_secs=2.0, track_cooldown_secs=15
+        let mut gate = MotionGate::new(4.0, Duration::from_secs(5));
+        let mut tracker = FaceTracker::new(Duration::from_secs(2), Duration::from_secs(15));
+        let static_frame = RgbImage::from_pixel(160, 120, Rgb([100, 100, 100]));
+        let seated = obs(40.0, 20.0, 120.0, 100.0, 90.0);
+        let t0 = Instant::now();
+
+        let mut sends = 0usize;
+        for sec in 0..=16u64 {
+            let now = t0 + Duration::from_secs(sec);
+            if gate.should_run_detector(&static_frame, now) {
+                let d = tracker.update(&[seated], now);
+                if d[0].should_send {
+                    sends += 1;
+                }
+            } else {
+                tracker.keep_alive(now);
+            }
+        }
+        // Sent at t=0s and t=15s ONLY (not at t=5s and t=10s!)
+        assert_eq!(sends, 2);
     }
 }

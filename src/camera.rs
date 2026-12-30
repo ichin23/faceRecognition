@@ -5,8 +5,11 @@ use thiserror::Error;
 use v4l::buffer::Type;
 use v4l::io::mmap::Stream;
 use v4l::io::traits::CaptureStream;
+use v4l::video::capture::Parameters;
 use v4l::video::Capture;
 use v4l::{Device, FourCC};
+
+const V4L_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum CameraError {
@@ -89,6 +92,21 @@ pub fn yuyv_to_rgb(yuyv: &[u8], width: u32, height: u32) -> Result<RgbImage> {
         .ok_or_else(|| anyhow::anyhow!("Failed to construct RGB image from YUYV buffer"))
 }
 
+pub fn slice_valid_frame_bytes(
+    buf: &[u8],
+    bytesused: u32,
+) -> std::result::Result<&[u8], CameraError> {
+    let n = bytesused as usize;
+    if n == 0 || n > buf.len() {
+        return Err(CameraError::CorruptFrame(format!(
+            "invalid V4L2 bytesused={} (buffer len={})",
+            bytesused,
+            buf.len()
+        )));
+    }
+    Ok(&buf[..n])
+}
+
 pub fn decode_mjpeg(bytes: &[u8]) -> std::result::Result<RgbImage, CameraError> {
     image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
         .map(|dyn_img| dyn_img.to_rgb8())
@@ -113,6 +131,7 @@ impl V4lCamera {
         device_path: &str,
         width: u32,
         height: u32,
+        target_fps: f32,
     ) -> std::result::Result<Self, CameraError> {
         let dev = Device::with_path(device_path)
             .map_err(|e| CameraError::OpenFailed(format!("{device_path}: {e}")))?;
@@ -146,8 +165,13 @@ impl V4lCamera {
             }
         };
 
-        let stream = Stream::with_buffers(&dev, Type::VideoCapture, 4)
+        // Best-effort camera FPS configuration to avoid stale frames queuing in ring buffers
+        let req_fps = target_fps.ceil().clamp(1.0, 60.0) as u32;
+        let _ = dev.set_params(&Parameters::with_fps(req_fps));
+
+        let mut stream = Stream::with_buffers(&dev, Type::VideoCapture, 2)
             .map_err(|e| CameraError::OpenFailed(format!("start mmap stream: {e}")))?;
+        stream.set_timeout(V4L_POLL_TIMEOUT);
 
         Ok(Self {
             stream,
@@ -160,14 +184,15 @@ impl V4lCamera {
 
 impl FrameSource for V4lCamera {
     fn next_frame(&mut self) -> std::result::Result<RgbImage, CameraError> {
-        let (buf, _meta) = self
+        let (buf, meta) = self
             .stream
             .next()
             .map_err(|e| CameraError::Disconnected(e.to_string()))?;
 
+        let valid = slice_valid_frame_bytes(buf, meta.bytesused)?;
         match self.pixel_format {
-            PixelFormat::Mjpeg => decode_mjpeg(buf),
-            PixelFormat::Yuyv => yuyv_to_rgb(buf, self.width, self.height)
+            PixelFormat::Mjpeg => decode_mjpeg(valid),
+            PixelFormat::Yuyv => yuyv_to_rgb(valid, self.width, self.height)
                 .map_err(|e| CameraError::CorruptFrame(e.to_string())),
         }
     }
@@ -215,5 +240,19 @@ mod tests {
     fn decode_mjpeg_rejects_corrupt_bytes_without_panic() {
         let err = decode_mjpeg(b"not-a-valid-jpeg").unwrap_err();
         assert!(matches!(err, CameraError::CorruptFrame(_)));
+    }
+
+    #[test]
+    fn slice_valid_frame_bytes_enforces_bytesused_bounds() {
+        let buf = [1u8, 2, 3, 4, 5, 6];
+        assert_eq!(slice_valid_frame_bytes(&buf, 4).unwrap(), &[1, 2, 3, 4]);
+        assert!(matches!(
+            slice_valid_frame_bytes(&buf, 0),
+            Err(CameraError::CorruptFrame(_))
+        ));
+        assert!(matches!(
+            slice_valid_frame_bytes(&buf, 10),
+            Err(CameraError::CorruptFrame(_))
+        ));
     }
 }

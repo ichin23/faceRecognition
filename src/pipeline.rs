@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+const MAX_CONSECUTIVE_CORRUPT_FRAMES: u32 = 30;
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PipelineStats {
     pub frames_processed: u64,
@@ -66,6 +68,7 @@ where
     let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(30));
 
     let mut camera: Option<C> = None;
+    let mut consecutive_corrupt: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         if camera.is_none() {
@@ -73,6 +76,7 @@ where
                 Ok(cam) => {
                     info!(format = %cam.format_description(), device = %config.device, "Camera opened");
                     backoff.reset();
+                    consecutive_corrupt = 0;
                     camera = Some(cam);
                 }
                 Err(err) => {
@@ -87,15 +91,34 @@ where
         let loop_start = Instant::now();
         let cam = camera.as_mut().unwrap();
         let frame = match cam.next_frame() {
-            Ok(frame) => frame,
+            Ok(frame) => {
+                consecutive_corrupt = 0;
+                frame
+            }
             Err(CameraError::CorruptFrame(msg)) => {
-                debug!(error = %msg, "Skipping corrupt camera frame");
+                consecutive_corrupt += 1;
+                if consecutive_corrupt >= MAX_CONSECUTIVE_CORRUPT_FRAMES {
+                    let delay = backoff.next_delay();
+                    warn!(
+                        error = %msg,
+                        count = consecutive_corrupt,
+                        retry_secs = delay.as_secs(),
+                        "Too many consecutive corrupt frames; reconnecting camera"
+                    );
+                    camera = None;
+                    consecutive_corrupt = 0;
+                    stats.reconnects += 1;
+                    interruptible_sleep(delay, &stop);
+                } else {
+                    debug!(error = %msg, "Skipping corrupt camera frame");
+                }
                 continue;
             }
             Err(CameraError::Disconnected(msg)) | Err(CameraError::OpenFailed(msg)) => {
                 let delay = backoff.next_delay();
                 warn!(error = %msg, retry_secs = delay.as_secs(), "Camera disconnected; will reconnect");
                 camera = None;
+                consecutive_corrupt = 0;
                 stats.reconnects += 1;
                 interruptible_sleep(delay, &stop);
                 continue;
@@ -105,6 +128,7 @@ where
         stats.frames_processed += 1;
         let now = Instant::now();
         if !motion.should_run_detector(&frame, now) {
+            tracker.keep_alive(now);
             let elapsed = loop_start.elapsed();
             if elapsed < frame_interval {
                 interruptible_sleep(frame_interval - elapsed, &stop);
@@ -446,5 +470,45 @@ mod tests {
 
         assert!(stats.faces_detected > 0);
         assert_eq!(stats.enqueued, 0);
+    }
+
+    #[test]
+    fn pipeline_reconnects_after_consecutive_corrupt_frames() {
+        let cfg = test_config();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_src = Arc::clone(&stop);
+        let queue = UploadQueue::new(12);
+        let detector = FakeDetector { dets: vec![] };
+
+        let mut open_count = 0usize;
+        let stats = run_pipeline_with(
+            &cfg,
+            || {
+                open_count += 1;
+                if open_count == 1 {
+                    let mut events = VecDeque::new();
+                    for _ in 0..35 {
+                        events.push_back(Err(CameraError::CorruptFrame("stuck".into())));
+                    }
+                    Ok(FakeSource {
+                        events,
+                        stop_on_empty: Arc::clone(&stop_src),
+                    })
+                } else {
+                    Ok(FakeSource {
+                        events: VecDeque::from([Ok(sharp_frame())]),
+                        stop_on_empty: Arc::clone(&stop_src),
+                    })
+                }
+            },
+            &detector,
+            Some(&queue),
+            stop,
+        )
+        .unwrap();
+
+        assert_eq!(open_count, 2);
+        assert_eq!(stats.reconnects, 1);
+        assert_eq!(stats.frames_processed, 1);
     }
 }

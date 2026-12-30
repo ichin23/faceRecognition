@@ -122,17 +122,24 @@ pub fn crop_and_encode_jpeg(
         return None;
     }
 
+    // Score sharpness strictly on the clamped unpadded face bbox so textured background
+    // inside the +35% alignment margin cannot mask a motion-blurred face.
+    let (fx, fy, fw, fh) = pad_and_clamp_bbox(bbox, frame.width(), frame.height(), 0.0);
+    if fw < 3 || fh < 3 {
+        return None;
+    }
+    let face_gray = imageops::grayscale(&imageops::crop_imm(frame, fx, fy, fw, fh).to_image());
+    let sharpness = laplacian_variance(&face_gray);
+    if sharpness < min_sharpness {
+        return None;
+    }
+
     let (x, y, w, h) = pad_and_clamp_bbox(bbox, frame.width(), frame.height(), padding);
     if w == 0 || h == 0 {
         return None;
     }
 
     let cropped = imageops::crop_imm(frame, x, y, w, h).to_image();
-    let gray = imageops::grayscale(&cropped);
-    let sharpness = laplacian_variance(&gray);
-    if sharpness < min_sharpness {
-        return None;
-    }
 
     let mut jpeg = Vec::with_capacity((w * h / 4) as usize);
     let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, jpeg_quality.clamp(1, 100));
@@ -212,5 +219,26 @@ mod tests {
         assert_eq!(&crop.jpeg[..2], &[0xFF, 0xD8]);
         assert!(crop.sharpness >= 40.0);
         assert!(image::load_from_memory(&crop.jpeg).is_ok());
+    }
+
+    #[test]
+    fn blurry_face_on_sharp_textured_background_is_rejected() {
+        // High-contrast checkerboard everywhere EXCEPT a flat (blurry) face bbox
+        let mut frame = RgbImage::new(320, 240);
+        for y in 0..240 {
+            for x in 0..320 {
+                let in_face = (100..180).contains(&x) && (80..160).contains(&y);
+                let v = if in_face {
+                    128
+                } else if (x / 2 + y / 2) % 2 == 0 {
+                    240
+                } else {
+                    15
+                };
+                frame.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        let face_box = Rect { x1: 100.0, y1: 80.0, x2: 180.0, y2: 160.0 };
+        assert!(crop_and_encode_jpeg(&frame, face_box, 0.35, 48, 40.0, 85).is_none());
     }
 }

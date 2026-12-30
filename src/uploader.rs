@@ -88,6 +88,16 @@ impl UploadQueue {
         state.closed = true;
         cvar.notify_all();
     }
+
+    /// Closes the queue and drops any unsent pending crops so daemon shutdown
+    /// finishes promptly without draining up to capacity * timeout seconds.
+    pub fn close_discard_pending(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.items.clear();
+        state.closed = true;
+        cvar.notify_all();
+    }
 }
 
 pub fn spawn_uploader(
@@ -215,9 +225,37 @@ mod tests {
         let srv = std::thread::spawn(move || {
             for idx in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    data.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let header_str = String::from_utf8_lossy(&data[..pos]).to_lowercase();
+                            let cl = header_str
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + cl);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if data.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&data).to_string();
                 received_srv.lock().unwrap().push(text);
                 let resp = if idx == 0 {
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror"
@@ -246,5 +284,17 @@ mod tests {
         assert!(reqs[0].to_lowercase().contains("authorization: bearer test-key"));
         assert!(reqs[0].contains("POST /api/v1/detections "));
         assert!(reqs[1].contains("sala-101"));
+    }
+
+    #[test]
+    fn close_discard_pending_drops_queued_items_for_fast_shutdown() {
+        let q = UploadQueue::new(12);
+        for id in 1..=5 {
+            q.enqueue_drop_oldest(make_job(id));
+        }
+        assert_eq!(q.len(), 5);
+        q.close_discard_pending();
+        assert_eq!(q.len(), 0);
+        assert!(q.pop_blocking().is_none());
     }
 }

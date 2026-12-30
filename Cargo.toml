@@ -8,7 +8,7 @@ description = "Headless CLI face detection and crop uploader for Armbian TV Boxe
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5", features = ["derive", "env"] }
-ctrlc = "3.4"
+ctrlc = { version = "3.4", features = ["termination"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "multipart"] }
 thiserror = "2.0"
